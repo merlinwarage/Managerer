@@ -42,6 +42,7 @@ static int  g_cur = -1;
 
 static int *g_view, g_nview, g_capview;
 static int  g_sortCol, g_sortDesc, g_onlyOutdated;
+static BOOL g_hasDetails;
 static int  g_anchor = -1, g_focus = -1, g_hoverRow = -1;
 static BOOL g_kbd;
 
@@ -263,6 +264,7 @@ static void rebuild_view(void)
 {
     Manager *m = cur();
     g_nview = 0;
+    g_hasDetails = FALSE;
     if (m) {
         if (g_capview < m->pkgs.count) { g_capview = m->pkgs.count + 64; g_view = xrealloc(g_view, (size_t)g_capview * sizeof(int)); }
         WCHAR filt[256];
@@ -273,6 +275,7 @@ static void rebuild_view(void)
             if (g_onlyOutdated && !pkg_outdated(p)) continue;
             if (*f && !StrStrIW(p->name, f) && !StrStrIW(p->id, f) && !StrStrIW(p->desc, f)) continue;
             g_view[g_nview++] = i;
+            if (p->desc[0] || p->loc[0] || _wcsicmp(p->id, p->name)) g_hasDetails = TRUE;
         }
         s_sortM = m;
         qsort(g_view, (size_t)g_nview, sizeof(int), cmp_view);
@@ -308,26 +311,25 @@ static void start_query(int mi, int kind)
     WCHAR title[200];
     _snwprintf_s(title, 200, _TRUNCATE, L"%s %s", m->name, kind == JK_LIST ? L"list" : kind == JK_OUTDATED ? L"updates" : L"query");
     Job *j = job_new(kind, mi, title);
-    int n = 0;
     if (kind == JK_VERSION) {
         if (!m->cmd[C_VERSION] || !m->exe[0]) { job_free(j); m->verLoaded = TRUE; return; }
-        job_add_cmds(j, mgr_expand(m, m->cmd[C_VERSION], NULL, 0, &n), n);
+        job_add_tpl(j, m, m->cmd[C_VERSION]);
         m->verLoading = TRUE;
     } else if (kind == JK_LIST) {
         j->parser = m->parser;
         j->listGen = ++m->listGen;
         if (parser_is_fs(m->parser)) copy_str(j->fsRoot, MAX_PATH, m->root);
-        else if (m->cmd[C_LIST]) job_add_cmds(j, mgr_expand(m, m->cmd[C_LIST], NULL, 0, &n), n);
+        else if (m->cmd[C_LIST]) job_add_tpl(j, m, m->cmd[C_LIST]);
         else { job_free(j); m->loaded = TRUE; return; }
         m->loading = TRUE;
     } else if (kind == JK_OUTDATED) {
         if (!m->cmd[C_OUTDATED]) { job_free(j); return; }
         j->parser = m->outParser;
-        job_add_cmds(j, mgr_expand(m, m->cmd[C_OUTDATED], NULL, 0, &n), n);
+        job_add_tpl(j, m, m->cmd[C_OUTDATED]);
         m->outLoading = TRUE;
     } else if (kind == JK_ROOT) {
         if (!m->cmd[C_ROOT]) { job_free(j); return; }
-        job_add_cmds(j, mgr_expand(m, m->cmd[C_ROOT], NULL, 0, &n), n);
+        job_add_tpl(j, m, m->cmd[C_ROOT]);
     }
     g_nqueries++;
     job_start(j);
@@ -403,6 +405,13 @@ static void on_job_done(Job *j)
         else _snwprintf_s(s, 300, _TRUNCATE, L"Failed: %s (exit code %ld, %.1f s)", j->title, (long)j->exitCode, secs);
         log_line(ok ? LOG_OK : LOG_FAIL, s);
         set_status(ok ? LOG_OK : LOG_FAIL, s);
+        if (!ok && !j->cancelled) {
+            WCHAR *e = j->err ? bytes_to_wide(j->err, j->errLen) : NULL;
+            const WCHAR *hint = diagnose(e);
+            if (!hint && j->text) hint = diagnose(j->text);
+            if (hint) logfmt(LOG_META, L"Hint: %s", hint);
+            free(e);
+        }
         if (m && j->refreshAfter && !j->cancelled) {
             for (int i = 0; i < m->pkgs.count; i++) m->pkgs.items[i].sel = FALSE;
             m->verLoaded = FALSE;
@@ -421,10 +430,20 @@ static void on_job_done(Job *j)
     if (j->kind == JK_VERSION) {
         m->verLoading = FALSE;
         m->verLoaded = TRUE;
-        WCHAR *t = j->text && !is_blank(j->text) ? j->text : NULL;
-        WCHAR *e = NULL;
-        if (!t && j->err) { e = bytes_to_wide(j->err, j->errLen); t = e; }
+        WCHAR *e = j->err ? bytes_to_wide(j->err, j->errLen) : NULL;
+        m->version[0] = 0;
+        /* a failing version command means the tool is broken; never take a
+         * "version" out of an error message (it may be node's, python's, ...) */
+        BOOL bad = j->exitCode != 0 && !j->cancelled;
+        WCHAR *t = j->text && !is_blank(j->text) ? j->text : (bad ? NULL : e);
         if (t) { strip_ansi(t); extract_version(t, m->version, 48); }
+        m->broken = bad && !m->version[0];
+        if (m->broken) {
+            m->errHint = diagnose(e);
+            if (!m->errHint) m->errHint = diagnose(j->text);
+            logfmt(LOG_FAIL, L"%s does not run (exit code %ld).%s%s", m->name, (long)j->exitCode,
+                   m->errHint ? L" Hint: " : L"", m->errHint ? m->errHint : L"");
+        }
         free(e);
     } else if (j->kind == JK_LIST) {
         if (j->listGen != m->listGen) { job_free(j); return; }
@@ -452,6 +471,8 @@ static void on_job_done(Job *j)
             if (!b.len) { WCHAR t[64]; _snwprintf_s(t, 64, _TRUNCATE, L"The command exited with code %ld.", (long)j->exitCode); wb_add(&b, t); }
             if (b.len > 1500) { b.s[1500] = 0; b.len = 1500; }
             m->error = b.s;
+            const WCHAR *h = diagnose(m->error);
+            if (h || !m->broken) m->errHint = h;   /* else keep the version job's hint */
             free(err);
             logfmt(LOG_FAIL, L"%s: could not read the package list (exit %ld)", m->name, (long)j->exitCode);
         } else {
@@ -645,7 +666,7 @@ static void do_install(void)
     ff[0].required = TRUE;
     WCHAR title[120], sub[400];
     _snwprintf_s(title, 120, _TRUNCATE, L"Install with %s", m->name);
-    _snwprintf_s(sub, 400, _TRUNCATE, L"Runs: %s", m->cmd[C_INSTALL]);
+    command_preview(m, m->cmd[C_INSTALL], sub, 400);
     Form f = { 0 };
     f.title = title;
     f.subtitle = sub;
@@ -716,7 +737,7 @@ static void do_clean(BOOL rebuild)
     }
     WCHAR ti[200];
     title_for(ti, m, label, NULL, 0);
-    queue_action(g_cur, cmd, NULL, 0, ti, cmd[0] == '@');
+    queue_action(g_cur, cmd, NULL, 0, ti, TRUE);
 }
 
 static void do_set_path(int mi)
@@ -1361,7 +1382,7 @@ static void col_layout(int *xs, int *ws, BOOL *showDet)
     int verW = S(150), latW = S(160);
     int nameW = avail * 38 / 100;
     if (nameW < S(200)) nameW = S(200);
-    *showDet = avail - nameW - verW - latW >= S(120);
+    *showDet = g_hasDetails && avail - nameW - verW - latW >= S(120);
     if (!*showDet) nameW = avail - verW - latW;
     if (nameW < S(120)) nameW = S(120);
     xs[1] = nameX;              ws[1] = nameW - S(12);
@@ -1399,10 +1420,28 @@ static void paint_empty(Manager *m, ULONGLONG now)
         return;
     }
     if (m->error && !m->pkgs.count) {
-        gfx_glyph(IC_WARN, cx - S(24), cy - S(90), S(48), S(48), F.iconLarge, C_RED);
-        gfx_text(L"Could not read the package list", cx - w / 2, cy - S(36), w, S(28), F.h1, C_TEXT, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         int ew = S(640);
         if (ew > rList.right - rList.left - S(48)) ew = rList.right - rList.left - S(48);
+        int hh = 0;
+        if (m->errHint) {                 /* hint card above the raw error */
+            HDC mdc = GetDC(g_hwnd);
+            HGDIOBJ o = SelectObject(mdc, F.ui);
+            RECT mr = { 0, 0, ew - S(56), 0 };
+            DrawTextW(mdc, m->errHint, -1, &mr, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+            SelectObject(mdc, o);
+            ReleaseDC(g_hwnd, mdc);
+            hh = mr.bottom + S(24);
+            cy += hh / 2;
+        }
+        gfx_glyph(IC_WARN, cx - S(24), cy - S(90) - hh, S(48), S(48), F.iconLarge, C_RED);
+        gfx_text(L"Could not read the package list", cx - w / 2, cy - S(36) - hh, w, S(28), F.h1, C_TEXT, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        if (m->errHint) {
+            int hy = cy - hh - S(4);
+            gfx_rrect(cx - ew / 2, hy, ew, hh - S(6), (float)S(8), mix(C_BG, C_ACCENT, 34), 255);
+            gfx_rrect(cx - ew / 2, hy, S(3), hh - S(6), (float)S(1), C_ACCENT, 255);
+            gfx_glyph(IC_INFO, cx - ew / 2 + S(14), hy + S(10), S(18), S(20), F.icon, C_ACCENT_HI);
+            gfx_text(m->errHint, cx - ew / 2 + S(42), hy + S(10), ew - S(56), hh - S(18), F.ui, C_TEXT, DT_WORDBREAK);
+        }
         gfx_rrect(cx - ew / 2, cy - S(2), ew, S(96), (float)S(8), C_CONSOLE, 255);
         gfx_text(m->error, cx - ew / 2 + S(12), cy + S(6), ew - S(24), S(80), F.mono, RGB(236, 160, 120), DT_WORDBREAK | DT_END_ELLIPSIS);
         int bw = btn_w(L"Retry", IC_REFRESH);
@@ -1469,6 +1508,11 @@ static void paint_content(ULONGLONG now)
             } else if (m->verLoading) {
                 gfx_spinner(sx + S(7), sy + S(11), S(5), C_TEXT3, now);
                 sx += S(20);
+            } else if (m->broken) {
+                int pw = gfx_text_w(L"not working", F.tiny) + S(14);
+                gfx_rrect(sx, sy + S(2), pw, S(18), (float)S(9), mix(C_BG, C_RED, 50), 255);
+                gfx_text(L"not working", sx, sy + S(2), pw, S(18), F.tiny, C_RED, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+                sx += pw + S(8);
             }
             if (m->admin) {
                 int pw = gfx_text_w(L"admin", F.tiny) + S(14);
@@ -1582,6 +1626,8 @@ static void paint_content(ULONGLONG now)
             if (pkg_outdated(p)) {
                 gfx_glyph(IC_ARROWUP, xs[3], y, S(14), rh, F.iconSmall, C_GREEN);
                 gfx_text(p->latest, xs[3] + S(18), y, ws[3] - S(18), rh, F.uiBold, C_GREEN, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            } else if (!p->version[0] && p->latest[0]) {
+                gfx_text(p->latest, xs[3], y, ws[3], rh, F.ui, C_TEXT2, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             } else if (mm->outChecked || p->latest[0]) {
                 gfx_text(L"up to date", xs[3], y, ws[3], rh, F.sm, C_TEXT3, DT_SINGLELINE | DT_VCENTER);
             }

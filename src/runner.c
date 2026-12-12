@@ -20,6 +20,10 @@ void runner_init(HWND notify)
     }
     if (!GetEnvironmentVariableW(L"USERPROFILE", s_home, MAX_PATH)) s_home[0] = 0;
 
+    /* cmd.exe and CreateProcess must not run a same-named program from the
+     * working folder (%USERPROFILE%) before the one on PATH. Checked on
+     * Windows 11: cmd.exe honours this variable. */
+    SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L"1");
     /* Child processes: plain, non-interactive, UTF-8 output where supported. */
     SetEnvironmentVariableW(L"NO_COLOR", L"1");
     SetEnvironmentVariableW(L"FORCE_COLOR", L"0");
@@ -49,7 +53,14 @@ Job *job_new(int kind, int mgr, const WCHAR *title)
     Job *j = xcalloc(1, sizeof(Job));
     j->kind = kind;
     j->mgr = mgr;
-    if (mgr >= 0 && mgr < g_nmgrs) copy_str(j->mgrId, 64, g_mgrs[mgr].id);
+    if (mgr >= 0 && mgr < g_nmgrs) {
+        copy_str(j->mgrId, 64, g_mgrs[mgr].id);
+        if (g_mgrs[mgr].exe[0]) {
+            _snwprintf_s(j->exeFull, MAX_PATH, _TRUNCATE, L"\"%s\"", g_mgrs[mgr].exe);
+            copy_str(j->exeShort, 64, PathFindFileNameW(g_mgrs[mgr].exe));
+            PathRemoveExtensionW(j->exeShort);
+        }
+    }
     copy_str(j->title, 200, title);
     j->stream = kind == JK_ACTION;
     InitializeCriticalSection(&j->cs);
@@ -62,6 +73,16 @@ void job_add_cmds(Job *j, WCHAR **cmds, int n)
     j->cmds = xrealloc(j->cmds, (size_t)(j->ncmds + n) * sizeof(WCHAR *));
     for (int i = 0; i < n; i++) j->cmds[j->ncmds++] = cmds[i];
     free(cmds);
+}
+
+/* Expands a template (no package targets) and appends the commands.
+ * Two statements on purpose: the argument evaluation order of
+ * job_add_cmds(j, mgr_expand(..., &n), n) is unspecified in C. */
+void job_add_tpl(Job *j, Manager *m, const WCHAR *tpl)
+{
+    int n = 0;
+    WCHAR **v = mgr_expand(m, tpl, NULL, 0, &n);
+    job_add_cmds(j, v, n);
 }
 
 void job_free(Job *j)
@@ -383,7 +404,12 @@ static DWORD WINAPI job_thread(LPVOID param)
             if (j->stream) {
                 WBuf b = { 0 };
                 wb_add(&b, L"> ");
-                wb_add(&b, c);
+                const WCHAR *x = j->exeFull[0] ? wcsstr(c, j->exeFull) : NULL;
+                if (x) {                      /* show "npm view ..." instead of the full path */
+                    wb_addn(&b, c, (size_t)(x - c));
+                    wb_add(&b, j->exeShort);
+                    wb_add(&b, x + wcslen(j->exeFull));
+                } else wb_add(&b, c);
                 post_log(LOG_META, b.s);
                 wb_free(&b);
             }

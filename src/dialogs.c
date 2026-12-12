@@ -490,7 +490,7 @@ int form_run(HWND owner, Form *f)
                                     0, 0, 10, 10, f->pane, (HMENU)(INT_PTR)(100 + i), NULL, NULL);
         } else if (ff->type == FF_MULTI) {
             ff->h = CreateWindowExW(0, L"EDIT", ff->value, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE |
-                                    ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 10, 10, f->pane,
+                                    ES_WANTRETURN | ES_AUTOVSCROLL, 0, 0, 10, 10, f->pane,
                                     (HMENU)(INT_PTR)(100 + i), NULL, NULL);
             dark_control(ff->h, NULL);
         } else if (ff->type == FF_COMBO) {
@@ -504,7 +504,7 @@ int form_run(HWND owner, Form *f)
             SendMessageW(ff->h, WM_SETFONT, (WPARAM)(ff->mono ? F.mono : F.ui), TRUE);
             if (ff->cue && ff->type != FF_COMBO) SendMessageW(ff->h, EM_SETCUEBANNER, TRUE, (LPARAM)ff->cue);
             if (ff->type != FF_COMBO) SendMessageW(ff->h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
-            if (!first) first = ff->h;
+            if (!first && ff->type != FF_COMBO) first = ff->h;
         }
     }
     form_layout(f);

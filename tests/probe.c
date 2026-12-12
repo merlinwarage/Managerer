@@ -18,10 +18,10 @@ static Job *run(int mi, int kind)
 {
     Manager *m = &g_mgrs[mi];
     Job *j = job_new(kind, mi, L"probe");
-    int n = 0, c = kind == JK_LIST ? C_LIST : kind == JK_OUTDATED ? C_OUTDATED : C_VERSION;
+    int c = kind == JK_LIST ? C_LIST : kind == JK_OUTDATED ? C_OUTDATED : C_VERSION;
     j->parser = kind == JK_OUTDATED ? m->outParser : m->parser;
     if (kind == JK_LIST && parser_is_fs(m->parser)) copy_str(j->fsRoot, MAX_PATH, m->root);
-    else if (m->cmd[c]) job_add_cmds(j, mgr_expand(m, m->cmd[c], NULL, 0, &n), n);
+    else if (m->cmd[c]) job_add_tpl(j, m, m->cmd[c]);
     for (int i = 0; i < j->ncmds; i++) wprintf(L"> %ls\n", j->cmds[i]);
     job_start(j);
     MSG msg;
@@ -44,7 +44,7 @@ int wmain(int argc, WCHAR **argv)
         dump(&l);
         return 0;
     }
-    runner_init(NULL);
+    runner_init(CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL));
     config_load();
     mgr_init_builtins();
     config_load_managers();

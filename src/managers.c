@@ -28,7 +28,10 @@ typedef struct {
     const WCHAR *x[MAX_EXTRA * 2];
 } MgrDef;
 
+/* Windows PowerShell started from PowerShell 7 inherits a PSModulePath that
+ * breaks PowerShellGet; every PS command first restores the 5.1 default. */
 #define PS L"{exe} -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
+#define PSFIX L"$env:PSModulePath=[IO.Path]::Combine([Environment]::GetFolderPath('MyDocuments'),'WindowsPowerShell\\Modules')+';'+$env:ProgramFiles+'\\WindowsPowerShell\\Modules;'+[Environment]::GetEnvironmentVariable('PSModulePath','Machine'); "
 #define WG_ACCEPT L" --accept-package-agreements --accept-source-agreements --disable-interactivity"
 
 #define CONDA_CMDS(base) { \
@@ -297,15 +300,15 @@ static const MgrDef DEFS[] = {
     { L"psgallery", L"PowerShell modules", L"System", L"ps", RGB(38, 113, 190), L"https://www.powershellgallery.com", L"PSReadLine Pester",
       NULL, L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", NULL, NULL,
       { [C_VERSION] = PS L"\"$PSVersionTable.PSVersion.ToString()\"",
-        [C_LIST] = PS L"\"Get-InstalledModule | Select-Object Name,@{n='Version';e={$_.Version.ToString()}},Description | ConvertTo-Json -Compress\"",
-        [C_INSTALL] = PS L"\"Install-Module -Name '{pkg}' -Scope CurrentUser -Force -AllowClobber\"",
-        [C_REMOVE] = PS L"\"Uninstall-Module -Name '{pkg}' -AllVersions -Force\"",
-        [C_UPDATE] = PS L"\"Update-Module -Name '{pkg}' -Force\"",
-        [C_UPDATEALL] = PS L"\"Get-InstalledModule | Update-Module -Force\"",
-        [C_INFO] = PS L"\"Get-InstalledModule -Name '{pkg}' | Format-List Name,Version,Author,Description,InstalledLocation\"",
-        [C_SEARCH] = PS L"\"Find-Module -Name '*{pkg}*' | Select-Object -First 30 Name,Version,Description | Format-Table -AutoSize\"" },
+        [C_LIST] = PS L"\"" PSFIX L"Get-InstalledModule | Select-Object Name,@{n='Version';e={$_.Version.ToString()}},Description | ConvertTo-Json -Compress\"",
+        [C_INSTALL] = PS L"\"" PSFIX L"Install-Module -Name '{pkg}' -Scope CurrentUser -Force -AllowClobber\"",
+        [C_REMOVE] = PS L"\"" PSFIX L"Uninstall-Module -Name '{pkg}' -AllVersions -Force\"",
+        [C_UPDATE] = PS L"\"" PSFIX L"Update-Module -Name '{pkg}' -Force\"",
+        [C_UPDATEALL] = PS L"\"" PSFIX L"Get-InstalledModule | Update-Module -Force\"",
+        [C_INFO] = PS L"\"" PSFIX L"Get-InstalledModule -Name '{pkg}' | Format-List Name,Version,Author,Description,InstalledLocation\"",
+        [C_SEARCH] = PS L"\"" PSFIX L"Find-Module -Name '*{pkg}*' | Select-Object -First 30 Name,Version,Description | Format-Table -AutoSize\"" },
       NULL, NULL, P_JSON, P_AUTO, 0,
-      { L"List repositories", PS L"\"Get-PSRepository | Format-Table -AutoSize\"" } },
+      { L"List repositories", PS L"\"" PSFIX L"Get-PSRepository | Format-Table -AutoSize\"" } },
 };
 
 static int s_ndefs = sizeof(DEFS) / sizeof(DEFS[0]);
@@ -389,13 +392,17 @@ void mgr_remove(int index)
     g_nmgrs--;
 }
 
-static BOOL search_name(const WCHAR *name, BOOL skipStore, WCHAR *out, WCHAR *storeFallback)
+/* Searches only the PATH directories. SearchPathW(NULL, ...) would also look
+ * in the app's folder and the current folder, where a stray npm.cmd could
+ * shadow the real one. */
+static BOOL search_name(const WCHAR *path, const WCHAR *name, BOOL skipStore, WCHAR *out, WCHAR *storeFallback)
 {
     static const WCHAR *const exts[] = { L".exe", L".cmd", L".bat", L".com" };
+    if (!path || !*path || wcspbrk(name, L"\\/:")) return FALSE;
     BOOL hasExt = wcschr(name, '.') != NULL;
     for (int e = 0; e < (hasExt ? 1 : 4); e++) {
         WCHAR buf[MAX_PATH];
-        if (SearchPathW(NULL, name, hasExt ? NULL : exts[e], MAX_PATH, buf, NULL)) {
+        if (SearchPathW(path, name, hasExt ? NULL : exts[e], MAX_PATH, buf, NULL)) {
             if (skipStore && StrStrIW(buf, L"\\Microsoft\\WindowsApps\\")) {
                 if (!storeFallback[0]) copy_str(storeFallback, MAX_PATH, buf);
                 continue;
@@ -417,10 +424,14 @@ void mgr_detect(Manager *m)
     }
     WCHAR storeFb[MAX_PATH] = L"";
     if (!m->exe[0] && m->exeNames) {
+        DWORD pn = GetEnvironmentVariableW(L"PATH", NULL, 0);
+        WCHAR *path = xmalloc((pn + 1) * sizeof(WCHAR));
+        if (!pn || !GetEnvironmentVariableW(L"PATH", path, pn)) path[0] = 0;
         WCHAR *dup = xwcsdup(m->exeNames), *ctx = NULL;
         for (WCHAR *t = wcstok_s(dup, L";", &ctx); t && !m->exe[0]; t = wcstok_s(NULL, L";", &ctx))
-            search_name(wtrim(t), (m->flags & MF_SKIPSTORE) != 0, m->exe, storeFb);
+            search_name(path, wtrim(t), (m->flags & MF_SKIPSTORE) != 0, m->exe, storeFb);
         free(dup);
+        free(path);
     }
     if (!m->exe[0] && m->exePaths) first_existing(m->exePaths, FALSE, m->exe, MAX_PATH);
     if (!m->exe[0] && storeFb[0]) copy_str(m->exe, MAX_PATH, storeFb);
@@ -431,6 +442,7 @@ void mgr_detect(Manager *m)
 
 void mgr_detect_all(void)
 {
+    env_refresh();      /* pick up managers installed after we started */
     for (int i = 0; i < g_nmgrs; i++) mgr_detect(&g_mgrs[i]);
 }
 
@@ -497,6 +509,29 @@ WCHAR **mgr_expand(Manager *m, const WCHAR *tpl, const Target *t, int nt, int *o
     for (int i = 0; i < n; i++) v[i] = expand_one(m, tpl, t, nt, per ? i : -1);
     *outN = n;
     return v;
+}
+
+/* Human-readable form of a template: "npm install -g <packages>". */
+void command_preview(Manager *m, const WCHAR *tpl, WCHAR *out, int cch)
+{
+    WBuf b = { 0 };
+    wb_add(&b, L"");
+    WCHAR exe[MAX_PATH];
+    if (m->exe[0]) copy_str(exe, MAX_PATH, PathFindFileNameW(m->exe));
+    else if (m->exeNames) { copy_str(exe, MAX_PATH, m->exeNames); WCHAR *s = wcschr(exe, ';'); if (s) *s = 0; }
+    else exe[0] = 0;
+    PathRemoveExtensionW(exe);
+    for (const WCHAR *p = tpl ? tpl : L""; *p;) {
+        if (!wcsncmp(p, L"{exe}", 5)) { wb_add(&b, exe); p += 5; }
+        else if (!wcsncmp(p, L"{pkgs}", 6)) { wb_add(&b, L"<packages>"); p += 6; }
+        else if (!wcsncmp(p, L"{pkg@latest}", 12)) { wb_add(&b, L"<package>@latest"); p += 12; }
+        else if (!wcsncmp(p, L"{pkg}", 5)) { wb_add(&b, L"<package>"); p += 5; }
+        else if (!wcsncmp(p, L"{loc}", 5)) { wb_add(&b, L"<folder>"); p += 5; }
+        else if (!wcsncmp(p, L"{root}", 6)) { wb_add(&b, m->root[0] ? m->root : L"<cache>"); p += 6; }
+        else wb_addc(&b, *p++);
+    }
+    _snwprintf_s(out, cch, _TRUNCATE, L"Runs: %s", b.s);
+    wb_free(&b);
 }
 
 void free_strv(WCHAR **v, int n)

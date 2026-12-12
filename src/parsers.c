@@ -316,7 +316,7 @@ static void parse_table(WCHAR *text, PkgList *out)
     static const WCHAR *const nId[]   = { L"Id", L"Package Id", NULL };
     static const WCHAR *const nVer[]  = { L"Version", L"Installed Version", L"Installed", L"Current", NULL };
     static const WCHAR *const nLat[]  = { L"Available", L"Latest Version", L"Latest", L"Available Version", NULL };
-    static const WCHAR *const nDesc[] = { L"Info", L"Description", L"Commands", L"Source", NULL };
+    static const WCHAR *const nDesc[] = { L"Info", L"Description", L"Commands", NULL };
     int cn = find_col(names, ncol, nName), ci = find_col(names, ncol, nId);
     int cv = find_col(names, ncol, nVer), cl = find_col(names, ncol, nLat), cd = find_col(names, ncol, nDesc);
     if (cn < 0) {                   /* localised headers: fall back to column order */

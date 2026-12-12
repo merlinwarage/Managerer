@@ -1,5 +1,7 @@
 /* util.c - memory, strings, encodings, files, package lists */
 #include "app.h"
+#include <userenv.h>
+#pragma comment(lib, "userenv.lib")
 
 void *xmalloc(size_t n)
 {
@@ -274,6 +276,137 @@ void format_ago(ULONGLONG ms, WCHAR *out, int cch)
     else if (s < 60) _snwprintf_s(out, cch, _TRUNCATE, L"%llus ago", s);
     else if (s < 3600) _snwprintf_s(out, cch, _TRUNCATE, L"%llum ago", s / 60);
     else _snwprintf_s(out, cch, _TRUNCATE, L"%lluh ago", s / 3600);
+}
+
+/* ---------- environment refresh ----------
+ * A process keeps the environment it was started with. If a package manager
+ * was installed after Explorer/the terminal that started us, it is missing
+ * from our PATH. env_refresh() rebuilds the user's current environment from
+ * the registry (CreateEnvironmentBlock) and applies it:
+ *   PATH  = registry PATH, then entries we inherited that it does not have
+ *           (keeps e.g. an activated venv/conda, but after the registry ones)
+ *   other = set only when we did not inherit the variable, so values set in
+ *           the starting shell win. */
+static void path_norm(const WCHAR *s, size_t n, WCHAR *out, size_t cch)
+{
+    while (n && (*s == L' ' || *s == L'"')) { s++; n--; }
+    while (n && (s[n - 1] == L' ' || s[n - 1] == L'"')) n--;
+    while (n > 3 && (s[n - 1] == L'\\' || s[n - 1] == L'/')) n--;
+    if (n >= cch) n = 0;                       /* too long: ignore entry */
+    wmemcpy(out, s, n);
+    out[n] = 0;
+}
+
+/* appends the entries of `list` that `b` does not contain yet */
+static void path_merge(WBuf *b, const WCHAR *list)
+{
+    WCHAR t[1024], u[1024];
+    for (const WCHAR *p = list; p && *p;) {
+        const WCHAR *e = wcschr(p, L';');
+        size_t n = e ? (size_t)(e - p) : wcslen(p);
+        path_norm(p, n, t, 1024);
+        p += n + (e ? 1 : 0);
+        if (!t[0]) continue;
+        BOOL dup = FALSE;
+        for (const WCHAR *q = b->s; q && *q && !dup;) {
+            const WCHAR *f = wcschr(q, L';');
+            size_t m = f ? (size_t)(f - q) : wcslen(q);
+            path_norm(q, m, u, 1024);
+            dup = _wcsicmp(t, u) == 0;
+            q += m + (f ? 1 : 0);
+        }
+        if (dup || b->len + wcslen(t) + 1 >= 32000) continue;
+        if (b->len) wb_addc(b, L';');
+        wb_add(b, t);
+    }
+}
+
+static WCHAR *env_get(const WCHAR *name)
+{
+    DWORD n = GetEnvironmentVariableW(name, NULL, 0);
+    if (!n) return NULL;
+    WCHAR *v = xmalloc(n * sizeof(WCHAR));
+    if (!GetEnvironmentVariableW(name, v, n)) v[0] = 0;
+    return v;
+}
+
+void env_refresh(void)
+{
+    static WCHAR *s_origPath;          /* PATH this process started with   */
+    static WCHAR *s_origNames;         /* ";NAME;NAME;..." inherited names  */
+    if (!s_origNames) {
+        s_origPath = env_get(L"PATH");
+        WBuf nb = { 0 };
+        wb_addc(&nb, L';');
+        WCHAR *blk = GetEnvironmentStringsW();
+        for (WCHAR *v = blk; v && *v; v += wcslen(v) + 1) {
+            WCHAR *eq = wcschr(v + 1, L'=');
+            if (!eq || *v == L'=') continue;
+            wb_addn(&nb, v, (size_t)(eq - v));
+            wb_addc(&nb, L';');
+        }
+        if (blk) FreeEnvironmentStringsW(blk);
+        s_origNames = nb.s;
+    }
+
+    HANDLE tok = NULL;
+    void *env = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, &tok)) return;
+    BOOL ok = CreateEnvironmentBlock(&env, tok, FALSE);
+    CloseHandle(tok);
+    if (!ok || !env) return;
+
+    const WCHAR *freshPath = NULL;
+    for (WCHAR *v = env; *v; v += wcslen(v) + 1) {
+        WCHAR *eq = wcschr(v + 1, L'=');
+        if (!eq || *v == L'=') continue;
+        size_t nl = (size_t)(eq - v);
+        if (nl == 4 && _wcsnicmp(v, L"PATH", 4) == 0) { freshPath = eq + 1; continue; }
+        WCHAR name[256], key[260];
+        if (nl >= 256) continue;
+        wmemcpy(name, v, nl);
+        name[nl] = 0;
+        _snwprintf_s(key, 260, _TRUNCATE, L";%s;", name);
+        if (!StrStrIW(s_origNames, key)) SetEnvironmentVariableW(name, eq + 1);
+    }
+    WBuf b = { 0 };
+    path_merge(&b, freshPath);
+    path_merge(&b, s_origPath);
+    if (b.len) SetEnvironmentVariableW(L"PATH", b.s);
+    wb_free(&b);
+    DestroyEnvironmentBlock(env);
+}
+
+/* ---------- known failure patterns -> a short, actionable hint ---------- */
+const WCHAR *diagnose(const WCHAR *t)
+{
+    if (!t || !*t) return NULL;
+    static const struct { const WCHAR *a, *b; const WCHAR *hint; } R[] = {
+        { L"corepack", L"Cannot find module",
+          L"This yarn/pnpm launcher needs Corepack, which Node.js 25 and later no longer include. "
+          L"Install the tool directly (npm install -g yarn) or install Corepack (npm install -g corepack, then corepack enable)." },
+        { L"corepack", L"MODULE_NOT_FOUND",
+          L"This launcher needs Corepack, which Node.js 25 and later no longer include. "
+          L"Install the tool directly with npm, or install Corepack and run corepack enable." },
+        { L"Python was not found", NULL,
+          L"Windows started the Microsoft Store placeholder instead of Python. Install Python, or turn off the "
+          L"python app execution aliases in Settings > Apps > Advanced app settings." },
+        { L"No module named pip", NULL, L"This Python has no pip. Run: python -m ensurepip --upgrade" },
+        { L"is not recognized as an internal or external command", NULL,
+          L"The program could not be started. Set its location with More > Set executable path." },
+        { L"running scripts is disabled", NULL,
+          L"PowerShell blocks scripts on this PC. Run in PowerShell: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned" },
+        { L"requires elevation", NULL, L"This needs administrator rights. Turn on More > Run actions as administrator." },
+        { L"Access is denied", NULL, L"Access was denied. Try More > Run actions as administrator, or close programs using these files." },
+        { L"EPERM", NULL, L"Permission denied. Try More > Run actions as administrator, or close programs using these files." },
+        { L"EACCES", NULL, L"Permission denied. Try More > Run actions as administrator." },
+        { L"ENOTFOUND", NULL, L"Network error: the registry could not be reached. Check the connection or proxy settings." },
+        { L"getaddrinfo", NULL, L"Network error: the registry could not be reached. Check the connection or proxy settings." },
+        { L"Could not resolve host", NULL, L"Network error: the host could not be resolved. Check the connection or proxy settings." },
+    };
+    for (int i = 0; i < (int)(sizeof R / sizeof R[0]); i++)
+        if (StrStrIW(t, R[i].a) && (!R[i].b || StrStrIW(t, R[i].b))) return R[i].hint;
+    return NULL;
 }
 
 /* ---------- package lists ---------- */

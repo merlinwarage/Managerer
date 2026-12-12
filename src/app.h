@@ -83,6 +83,8 @@ WCHAR  *read_file_utf(const WCHAR *path);
 BOOL    write_file_utf8(const WCHAR *path, const WCHAR *text);
 void    clipboard_set(HWND h, const WCHAR *text);
 void    format_ago(ULONGLONG ms, WCHAR *out, int cch);
+const WCHAR *diagnose(const WCHAR *errorText);
+void    env_refresh(void);
 
 /* ---------- packages ---------- */
 typedef struct {
@@ -142,6 +144,8 @@ typedef struct Manager {
     BOOL   loaded, loading, verLoaded, verLoading, outLoading, outChecked;
     ULONGLONG outTime, loadTime;
     WCHAR *error;
+    const WCHAR *errHint;    /* static text from diagnose(), or NULL      */
+    BOOL   broken;           /* found, but the version command fails      */
     int    outdatedCount;
     int    listGen;          /* bumps on every list reload (drops stale results) */
 } Manager;
@@ -165,6 +169,7 @@ const WCHAR *mgr_cmd_label(int c);
 typedef struct { const WCHAR *id; const WCHAR *loc; } Target;
 WCHAR  **mgr_expand(Manager *m, const WCHAR *tpl, const Target *t, int nt, int *outN);
 void     free_strv(WCHAR **v, int n);
+void     command_preview(Manager *m, const WCHAR *tpl, WCHAR *out, int cch);
 
 /* ---------- jobs (runner.c) ---------- */
 enum { JK_VERSION, JK_LIST, JK_OUTDATED, JK_ACTION, JK_ROOT };
@@ -173,6 +178,7 @@ typedef struct Job {
     struct Job *next;
     int     kind, mgr, listGen;
     WCHAR   mgrId[64];
+    WCHAR   exeFull[MAX_PATH], exeShort[64];   /* for readable command echo */
     WCHAR   title[200];
     WCHAR **cmds;
     int     ncmds;
@@ -196,6 +202,7 @@ typedef struct Job {
 void runner_init(HWND notify);
 Job *job_new(int kind, int mgr, const WCHAR *title);
 void job_add_cmds(Job *j, WCHAR **cmds, int n);
+void job_add_tpl(Job *j, Manager *m, const WCHAR *tpl);
 void job_start(Job *j);
 void job_cancel(Job *j);
 void job_free(Job *j);
