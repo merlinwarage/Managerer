@@ -683,7 +683,100 @@ static void do_install(void)
     free(t);
 }
 
-static void do_update_all(void)
+/* Update the outdated packages whose step to the latest version is at most
+ * maxLevel (UL_PATCH / UL_MINOR). Each one goes through the manager's normal
+ * update command, which installs the latest version: correct here because the
+ * latest version is within the chosen step. */
+static void update_by_level(int maxLevel)
+{
+    Manager *m = cur();
+    if (!m || !m->cmd[C_UPDATE]) return;
+    Target *t = xcalloc((size_t)m->pkgs.count + 1, sizeof(Target));
+    WBuf list = { 0 };
+    int n = 0, skipped = 0;
+    for (int i = 0; i < m->pkgs.count; i++) {
+        Package *p = &m->pkgs.items[i];
+        int l = pkg_update_level(p);
+        if (!l) continue;
+        if (l > maxLevel) { skipped++; continue; }
+        if (n < 12) {
+            WCHAR s[300];
+            _snwprintf_s(s, 300, _TRUNCATE, L"\n\x2022 %s   %s \x2192 %s", p->name, p->version, p->latest);
+            wb_add(&list, s);
+        }
+        t[n].id = p->id; t[n].loc = p->loc; n++;
+    }
+    const WCHAR *what = maxLevel == UL_PATCH ? L"patch" : L"minor or patch";
+    if (!n) {
+        WCHAR msg[200];
+        _snwprintf_s(msg, 200, _TRUNCATE, L"No package has a %s update. %d bigger update%s available.",
+                     what, skipped, skipped == 1 ? L" is" : L"s are");
+        message_box(g_hwnd, L"Nothing to update", msg);
+        wb_free(&list); free(t);
+        return;
+    }
+    WBuf b = { 0 };
+    WCHAR s[200];
+    _snwprintf_s(s, 200, _TRUNCATE, L"%d package%s with a %s update will be updated:", n, n == 1 ? L"" : L"s", what);
+    wb_add(&b, s);
+    wb_add(&b, list.s);
+    if (n > 12) { _snwprintf_s(s, 200, _TRUNCATE, L"\n\x2026 and %d more", n - 12); wb_add(&b, s); }
+    if (skipped) {
+        _snwprintf_s(s, 200, _TRUNCATE, L"\n\n%d update%s with a bigger version step %s skipped.",
+                     skipped, skipped == 1 ? L"" : L"s", skipped == 1 ? L"is" : L"are");
+        wb_add(&b, s);
+    }
+    WCHAR ti[200];
+    _snwprintf_s(ti, 200, _TRUNCATE, maxLevel == UL_PATCH ? L"Install patch updates?" : L"Install minor and patch updates?");
+    if (confirm_box(g_hwnd, ti, b.s, L"Update", FALSE)) {
+        title_for(ti, m, maxLevel == UL_PATCH ? L"Patch update" : L"Minor update", t, n);
+        queue_action(g_cur, m->cmd[C_UPDATE], t, n, ti, TRUE);
+    }
+    wb_free(&b); wb_free(&list); free(t);
+}
+
+static void do_update_all_now(void);
+
+/* Update all button: a menu to choose how far to update, when the manager
+ * can update single packages and report their latest versions. */
+static void do_update_all(int x, int y)
+{
+    Manager *m = cur();
+    if (!m) return;
+    if (!m->cmd[C_UPDATE] || !m->cmd[C_OUTDATED]) { do_update_all_now(); return; }
+    int cnt[4] = { 0 };
+    for (int i = 0; i < m->pkgs.count; i++) cnt[pkg_update_level(&m->pkgs.items[i])]++;
+    int minor = cnt[UL_PATCH] + cnt[UL_MINOR], all = minor + cnt[UL_MAJOR];
+    BOOL known = m->outChecked && !m->outLoading;
+    enum { U_ALL = 1, U_MINOR, U_PATCH, U_CHECK };
+    HMENU mn = CreatePopupMenu();
+    WCHAR s[120];
+    if (known) _snwprintf_s(s, 120, _TRUNCATE, L"All updates, including major\t%d", all);
+    else copy_str(s, 120, L"All updates");
+    AppendMenuW(mn, MF_STRING, U_ALL, s);
+    AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
+    _snwprintf_s(s, 120, _TRUNCATE, known ? L"Minor and patch only (no major)\t%d" : L"Minor and patch only (no major)", minor);
+    AppendMenuW(mn, MF_STRING | (known && minor ? 0 : MF_GRAYED), U_MINOR, s);
+    _snwprintf_s(s, 120, _TRUNCATE, known ? L"Patch only (bug fixes)\t%d" : L"Patch only (bug fixes)", cnt[UL_PATCH]);
+    AppendMenuW(mn, MF_STRING | (known && cnt[UL_PATCH] ? 0 : MF_GRAYED), U_PATCH, s);
+    if (!known) {
+        AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(mn, MF_STRING | (m->outLoading ? MF_GRAYED : 0), U_CHECK,
+                    m->outLoading ? L"Checking for updates\x2026" : L"Check for updates first");
+    }
+    POINT pt = { x, y };
+    ClientToScreen(g_hwnd, &pt);
+    int cmd = TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
+    DestroyMenu(mn);
+    switch (cmd) {
+    case U_ALL: do_update_all_now(); break;
+    case U_MINOR: update_by_level(UL_MINOR); break;
+    case U_PATCH: update_by_level(UL_PATCH); break;
+    case U_CHECK: start_query(g_cur, JK_OUTDATED); break;
+    }
+}
+
+static void do_update_all_now(void)
 {
     Manager *m = cur();
     if (!m) return;
@@ -869,6 +962,7 @@ static void edit_custom(int editIdx, int fromIdx)
     f.f = ff;
     f.n = CF_N;
     f.width = 680;
+    f.maxPct = 60;          /* long form: scrolls instead of filling the screen */
     f.onChange = custom_change;
 
     if (em) {
@@ -1828,7 +1922,7 @@ static void do_button(int act)
     Manager *m = cur();
     switch (act) {
     case A_INSTALL: do_install(); break;
-    case A_UPDATEALL: do_update_all(); break;
+    case A_UPDATEALL: do_update_all_now(); break;
     case A_CLEAN: do_clean(FALSE); break;
     case A_REFRESH: if (m) { m->verLoaded = FALSE; load_manager(g_cur, TRUE); } break;
     case A_RETRY: if (m) load_manager(g_cur, TRUE); break;
@@ -1873,6 +1967,8 @@ static void on_click(Hit *h, int x, int y, UINT keys)
     case H_BTN:
         if (h->param == A_MORE) {
             manager_menu(g_cur, h->rc.left, h->rc.bottom + S(4));
+        } else if (h->param == A_UPDATEALL) {
+            do_update_all(h->rc.left, h->rc.bottom + S(4));
         } else do_button(h->param);
         break;
     case H_CHIP: g_onlyOutdated = h->param; g_pkgTarget = 0; rebuild_view(); break;

@@ -99,6 +99,8 @@ void     pkglist_add(PkgList *l, const WCHAR *name, const WCHAR *id, const WCHAR
 void     pkglist_clear(PkgList *l);
 Package *pkglist_find(PkgList *l, const WCHAR *key);
 BOOL     pkg_outdated(const Package *p);
+enum { UL_NONE, UL_PATCH, UL_MINOR, UL_MAJOR };
+int      pkg_update_level(const Package *p);   /* UL_* step from version to latest */
 
 /* ---------- JSON (json.c) ---------- */
 enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ };
@@ -303,6 +305,7 @@ typedef struct Form {
     int    n;
     BOOL   danger, noCancel;
     int    width;
+    int    maxPct;                /* max height, % of the work area (0 = 85) */
     void (*onChange)(struct Form *form, int field);
     void (*onExtra)(struct Form *form);
     void  *user;

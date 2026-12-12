@@ -459,7 +459,7 @@ int form_run(HWND owner, Form *f)
     HMONITOR mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof mi };
     GetMonitorInfoW(mon, &mi);
-    int maxH = (mi.rcWork.bottom - mi.rcWork.top) * 85 / 100;
+    int maxH = (mi.rcWork.bottom - mi.rcWork.top) * (f->maxPct > 0 ? f->maxPct : 85) / 100;
     if (h > maxH) h = maxH;
     if (h < S(200)) h = S(200);
     RECT wr = { 0, 0, w, h };

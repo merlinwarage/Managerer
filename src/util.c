@@ -448,11 +448,53 @@ Package *pkglist_find(PkgList *l, const WCHAR *key)
     return NULL;
 }
 
+/* up to 4 numeric parts of "v1.2.3-rc.1" -> {1,2,3,0}; FALSE if it does not
+ * start with a number (after an optional v/V/=) */
+static BOOL ver_parts(const WCHAR *s, long long out[4])
+{
+    memset(out, 0, 4 * sizeof out[0]);
+    while (*s == L' ' || *s == L'v' || *s == L'V' || *s == L'=') s++;
+    if (!iswdigit(*s)) return FALSE;
+    for (int i = 0; i < 4; i++) {
+        while (iswdigit(*s)) { if (out[i] < 100000000000LL) out[i] = out[i] * 10 + (*s - L'0'); s++; }
+        if (*s != L'.' || !iswdigit(s[1])) break;
+        s++;
+    }
+    return TRUE;
+}
+
+/* How big the step from version to latest is, by the caret rule used by
+ * npm and Cargo: changing the left-most non-zero part of the installed
+ * version is breaking (so 0.1.x -> 0.2.0 counts as major). Anything that
+ * cannot be read as numbers counts as major. */
+int pkg_update_level(const Package *p)
+{
+    if (!pkg_outdated(p)) return UL_NONE;
+    long long a[4], b[4];
+    if (!ver_parts(p->version, a) || !ver_parts(p->latest, b)) return UL_MAJOR;
+    int d = 0;
+    while (d < 4 && a[d] == b[d]) d++;
+    if (d == 4) return UL_PATCH;                  /* only a pre-release/suffix differs */
+    int z = 0;
+    while (z < 2 && a[z] == 0) z++;
+    if (d <= z) return UL_MAJOR;
+    return d == 1 ? UL_MINOR : UL_PATCH;
+}
+
 BOOL pkg_outdated(const Package *p)
 {
     if (!p->latest[0] || !p->version[0]) return FALSE;
     if (!_wcsicmp(p->latest, p->version)) return FALSE;
     if (!_wcsicmp(p->latest, L"Unknown")) return FALSE;
+    long long a[4], b[4];
+    if (ver_parts(p->version, a) && ver_parts(p->latest, b)) {
+        for (int i = 0; i < 4; i++)
+            if (a[i] != b[i]) return b[i] > a[i];
+        /* same numbers: 1.2.3-rc.1 -> 1.2.3 is an update, the reverse is not;
+         * both with a suffix (pacman 1.2.3-1 -> 1.2.3-2): compare as text */
+        BOOL sa = wcschr(p->version, L'-') != NULL, sb = wcschr(p->latest, L'-') != NULL;
+        if (sa != sb) return sa;
+    }
     /* a "latest" lower than installed (pre-releases) is not an update */
     return StrCmpLogicalW(p->latest, p->version) > 0;
 }
