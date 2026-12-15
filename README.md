@@ -149,4 +149,4 @@ build\probe.exe --parse 2 output.txt  :: parse saved output (parser ids: 0 auto,
 
 ## License
 
-No license has been chosen yet. Add one before publishing.
+MIT
